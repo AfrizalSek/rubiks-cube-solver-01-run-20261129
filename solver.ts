@@ -304,12 +304,12 @@ function moveTable(kind: string, size: number): Int32Array {
   return tab;
 }
 
-function bfsPrune(size: number, moves: ArrayLike<number>, next: (i: number, m: number) => number): Uint8Array {
+function bfsPrune(size: number, moves: ArrayLike<number>, next: (i: number, m: number) => number, start = 0): Uint8Array {
   const tab = new Uint8Array(size).fill(255);
-  tab[0] = 0;
+  tab[start] = 0;
   const q = new Int32Array(size);
   let head = 0, tail = 0, done = 1;
-  q[tail++] = 0;
+  q[tail++] = start;
   for (let depth = 0; done < size; depth++) {
     const levelEnd = tail;
     while (head < levelEnd) {
@@ -393,12 +393,18 @@ export function initTables(): Tables {
     const nf = fr[arr * 18 + m];
     return (nc * N_ARR + nf) * 2 + ((m % 3 === 1) ? par : 1 - par);
   });
+  // NOTE: the UBtoDF coordinate of the SOLVED cube is 114, not 0 (edges
+  // 3,4,5 sit at positions 3,4,5: C(3,1)+C(4,2)+C(5,3) = 19, x 6! = 114).
+  // A BFS rooted at 0 measures distance from an arbitrary state, not from
+  // solved, so its values are NOT lower bounds (a 1-move cube read 5).
+  // Root it at the solved coordinate instead.
+  const ubSolved = permGet(solvedCubie().ep, 3, 5, 12);
   const p2ub = bfsPrune(N_UU * N_ARR * N_PAR, MOVES2, (i, m) => {
     const par = i % 2, arr = ((i / 2) | 0) % N_ARR, c = ((i / 2 / N_ARR) | 0);
     const nc = ub[c * 18 + m];
     const nf = fr[arr * 18 + m];
     return (nc * N_ARR + nf) * 2 + ((m % 3 === 1) ? par : 1 - par);
-  });
+  }, (ubSolved * N_ARR + 0) * N_PAR + 0);
   TBL = { tw, fl, fr, ud, udf, uu, ub, tf, slice, sliceTwist, sliceFlip, p2a, p2b, p2uu, p2ub, merge };
   return TBL;
 }
@@ -422,10 +428,15 @@ export function tableStats(): Record<string, number> {
 // earlier. Inside the subgroup it is dominated by the full h2 below.
 export function h2partial(t: Tables, udc: number, uuc: number, ubc: number, frc: number, par: number): number {
   const arr = frc % N_ARR;
-  const a = t.p2a[(udc * N_ARR + arr) * 2 + par];
+  // 255 = unreachable in the projected graph (the child is not in H, so its
+  // edge projection cannot be reached by phase-2 moves alone): ignore it,
+  // do not let it dominate the max.
+  let h = t.p2a[(udc * N_ARR + arr) * 2 + par];
   const b = t.p2uu[(uuc * N_ARR + arr) * 2 + par];
+  if (b !== 255 && b > h) h = b;
   const c = t.p2ub[(ubc * N_ARR + arr) * 2 + par];
-  return a > b ? (a > c ? a : c) : (b > c ? b : c);
+  if (c !== 255 && c > h) h = c;
+  return h;
 }
 
 // Phase-1 lower bound: the max of the three pairwise-combined pruning tables.
@@ -461,21 +472,32 @@ export function searchBest(t: Tables, start: { tw: number; fl: number; fr: numbe
     for (const f of faceOrder) for (const m of MOVES2) if (((m / 3) | 0) === f && (last === 6 || (f !== last && f !== last - 3))) b.push(m);
     next2.push(Int8Array.from(b));
   }
-  const h2 = (udc: number, udf: number, frc: number, par: number): number => {
+  // Phase-2 lower bound: the max of FOUR projections (corners, UR..DF edges,
+  // UR..UL edges, UB..DF edges), each crossed with slice-arrangement and
+  // parity. Each projection's BFS distance is a lower bound on the phase-2
+  // distance, so their max is too — and it is noticeably tighter than the
+  // usual two-table max, which underestimates the true d2 by 1-2 and makes
+  // failed d2 attempts explore huge subtrees.
+  const h2 = (udc: number, udf: number, uuc: number, ubc: number, frc: number, par: number): number => {
     const a = t.p2a[(udc * N_ARR + frc) * 2 + par];
     const b = t.p2b[(udf * N_ARR + frc) * 2 + par];
-    return a > b ? a : b;
+    const c = t.p2uu[(uuc * N_ARR + frc) * 2 + par];
+    const d = t.p2ub[(ubc * N_ARR + frc) * 2 + par];
+    let m = a > b ? a : b;
+    if (c > m) m = c;
+    if (d > m) m = d;
+    return m;
   };
-  const dfs2 = (depth: number, rem: number, udc: number, udf: number, frc: number, par: number, last: number): boolean => {
+  const dfs2 = (depth: number, rem: number, udc: number, udf: number, uuc: number, ubc: number, frc: number, par: number, last: number): boolean => {
     if (++nodes > cap) { stop = true; return false; }
     nodes2++;
     if (rem === 0) return udc === 0 && udf === 0 && frc === 0 && par === 0;
-    if (h2(udc, udf, frc, par) > rem) return false;
+    if (h2(udc, udf, uuc, ubc, frc, par) > rem) return false;
     const next = next2[last];
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       path[depth] = m;
-      if (dfs2(depth + 1, rem - 1, t.ud[udc * 18 + m], t.udf[udf * 18 + m], t.fr[frc * 18 + m], (m % 3 === 1) ? par : 1 - par, (m / 3) | 0)) return true;
+      if (dfs2(depth + 1, rem - 1, t.ud[udc * 18 + m], t.udf[udf * 18 + m], t.uu[uuc * 18 + m], t.ub[ubc * 18 + m], t.fr[frc * 18 + m], (m % 3 === 1) ? par : 1 - par, (m / 3) | 0)) return true;
       if (stop) return false;
     }
     return false;
@@ -484,9 +506,9 @@ export function searchBest(t: Tables, start: { tw: number; fl: number; fr: numbe
     const udf = t.merge[uuc * 336 + ubc];
     if (udf < 0) return;
     const last = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
-    const d2min = h2(udc, udf, frc, par);
+    const d2min = h2(udc, udf, uuc, ubc, frc, par);
     for (let d2 = d2min; d1 + d2 < bestLen; d2++) {
-      if (dfs2(d1, d2, udc, udf, frc, par, last)) {
+      if (dfs2(d1, d2, udc, udf, uuc, ubc, frc, par, last)) {
         best = Array.from(path.subarray(0, d1 + d2));
         bestLen = d1 + d2;
         return;
@@ -565,6 +587,94 @@ export function searchBest(t: Tables, start: { tw: number; fl: number; fr: numbe
   return { moves: best, nodes, nodes1, nodes2, budgetHit: stop, ordered };
 }
 
+// ---------------------------------------------------------------- rotations
+// Whole-cube rotations, for multi-orientation solving: the two-phase
+// subgroup H = <U,D,R2,F2,L2,B2> treats the U/D axis as special, so solving
+// the same cube with a different axis as U/D explores a different search
+// tree and often finds a shorter solution. Three axes: identity (U/D),
+// MX (F/B becomes U/D), MZ (R/L becomes U/D).
+// Facelet 3D coords (x right, y up, z front), facelet index order = Kociemba
+// order (faces U,R,F,D,L,B, 9 facelets each, row-major as seen from outside).
+const POS: ReadonlyArray<readonly [number, number, number]> = [
+  [-1, 1, -1], [0, 1, -1], [1, 1, -1], [-1, 1, 0], [0, 1, 0], [1, 1, 0], [-1, 1, 1], [0, 1, 1], [1, 1, 1], // U
+  [1, 1, 1], [1, 1, 0], [1, 1, -1], [1, 0, 1], [1, 0, 0], [1, 0, -1], [1, -1, 1], [1, -1, 0], [1, -1, -1], // R
+  [-1, 1, 1], [0, 1, 1], [1, 1, 1], [-1, 0, 1], [0, 0, 1], [1, 0, 1], [-1, -1, 1], [0, -1, 1], [1, -1, 1], // F
+  [-1, -1, 1], [0, -1, 1], [1, -1, 1], [-1, -1, 0], [0, -1, 0], [1, -1, 0], [-1, -1, -1], [0, -1, -1], [1, -1, -1], // D
+  [-1, 1, -1], [-1, 1, 0], [-1, 1, 1], [-1, 0, -1], [-1, 0, 0], [-1, 0, 1], [-1, -1, -1], [-1, -1, 0], [-1, -1, 1], // L
+  [1, 1, -1], [0, 1, -1], [-1, 1, -1], [1, 0, -1], [0, 0, -1], [-1, 0, -1], [1, -1, -1], [0, -1, -1], [-1, -1, -1], // B
+];
+const POS_IDX = new Map<string, number>();
+for (let i = 0; i < 54; i++) POS_IDX.set(POS[i].join(','), i);
+// Face normals in FACES order U,R,F,D,L,B.
+const NORM: ReadonlyArray<readonly [number, number, number]> = [
+  [0, 1, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], [-1, 0, 0], [0, 0, -1],
+];
+// Each facelet is identified by its 3D position AND its face normal: several
+// facelets share one position (a corner has three), so the position alone
+// does not say which sticker moves where. The lookup below is keyed by the
+// (position, normal) pair.
+const POSNORM_IDX = new Map<string, number>();
+for (let i = 0; i < 54; i++) {
+  const n = NORM[(i / 9) | 0];
+  POSNORM_IDX.set(`${POS[i].join(',')}|${n.join(',')}`, i);
+}
+// Rotation matrices (x,y,z) -> (x',y',z'), right-hand rule, +90 degrees.
+// MX: about +x: U->F, F->D, D->B, B->U (old F/B axis becomes U/D).
+// MZ: about +z: R->U, U->L, L->D, D->R (old R/L axis becomes U/D).
+type Mat = (x: number, y: number, z: number) => [number, number, number];
+const ROT_MAT: Mat[] = [
+  (x, y, z) => [x, y, z],
+  (x, y, z) => [x, -z, y],
+  (x, y, z) => [-y, x, z],
+];
+// For each rotation: rotPerm[j] = i means the relabeled cube's facelet j
+// comes from the original cube's facelet i (positions permuted by the
+// rotation matrix); sigma[f] = the new label of face f (the same rotation
+// read as a face map); sigmaInv is its inverse. Relabeling permutes BOTH
+// positions and colors, so the centers still match the standard scheme and
+// fromFacelets accepts the result. A solution of the relabeled cube maps
+// back through sigmaInv on faces (same power, sequence order unchanged).
+export const N_ROT = 3;
+const ROT_PERM: number[][] = [];
+const ROT_SIGMA: number[][] = [];
+const ROT_SIGMA_INV: number[][] = [];
+for (let r = 0; r < N_ROT; r++) {
+  const perm = new Array(54);
+  for (let i = 0; i < 54; i++) {
+    const [x, y, z] = POS[i];
+    const [qx, qy, qz] = ROT_MAT[r](x, y, z);
+    const n = NORM[(i / 9) | 0];
+    const [nx, ny, nz] = ROT_MAT[r](n[0], n[1], n[2]);
+    perm[POSNORM_IDX.get(`${qx},${qy},${qz}|${nx},${ny},${nz}`)!] = i;
+  }
+  ROT_PERM.push(perm);
+  const sig = new Array(6);
+  for (let f = 0; f < 6; f++) {
+    const [x, y, z] = NORM[f];
+    const [qx, qy, qz] = ROT_MAT[r](x, y, z);
+    sig[f] = NORM.findIndex((n) => n[0] === qx && n[1] === qy && n[2] === qz);
+  }
+  ROT_SIGMA.push(sig);
+  const inv = new Array(6);
+  for (let f = 0; f < 6; f++) inv[sig[f]] = f;
+  ROT_SIGMA_INV.push(inv);
+}
+export function rotateCubie(c: Cubie, rot: number): Cubie {
+  const s = toFacelets(c);
+  const p = ROT_PERM[rot];
+  const sig = ROT_SIGMA[rot];
+  let out = '';
+  for (let j = 0; j < 54; j++) out += FACES[sig[FACES.indexOf(s[p[j]])]];
+  const r = fromFacelets(out);
+  if (r === null) throw new Error('rotation produced an invalid cube');
+  return r;
+}
+export function mapMoves(moves: number[], rot: number): number[] {
+  if (rot === 0) return moves;
+  const mf = ROT_SIGMA_INV[rot];
+  return moves.map((m) => mf[(m / 3) | 0] * 3 + (m % 3));
+}
+
 export const coordsOfPub = coordsOf;
 function coordsOf(t: Tables, c: Cubie): { tw: number; fl: number; fr: number; ud: number; uu: number; ub: number; par: number } {
   return {
@@ -575,44 +685,59 @@ function coordsOf(t: Tables, c: Cubie): { tw: number; fl: number; fr: number; ud
 }
 
 // Solve one cube. Several deterministic variants share the node budget:
-// original / inverse cube x a few face-try orders. Each variant only looks
-// for something strictly shorter than the best so far. The first variant
-// (original, natural order) doubles as the fallback: it finds a 21-22 move
-// solution fast, so an answer always exists.
+// orientation (3 axes) x original/inverse cube x a few face-try orders.
+// Each variant only looks for something strictly shorter than the best so
+// far. The first variant (identity, original, natural order) doubles as the
+// fallback: it finds a 21-22 move solution fast, so an answer always exists.
 export function solveCube(cube: Cubie, nodeBudget: number, verbose?: (msg: string) => void): { moves: number[]; nodes: number } {
   const t = initTables();
   if (isSolved(cube)) return { moves: [], nodes: 0 };
   const log = verbose ?? ((_m: string) => {});
   let totalNodes = 0;
   let best: number[] | null = null;
-  const invCube = invertCubie(cube);
-  const starts = [coordsOf(t, cube), coordsOf(t, invCube)];
   // Tuned constants (fixed: no environment input, so runs are deterministic):
   // phase-1 children are visited in ascending (phase-2 guess, phase-1 bound)
-  // order up to depth 3; deeper levels use the fixed face order.
-  const ORDER_H2_DEPTH = 3;
+  // order up to each variant's depth; deeper levels use the fixed face order.
   const orders: readonly number[][] = [[0, 1, 2, 3, 4, 5], [1, 2, 3, 4, 5, 0]];
-  // variant order: original first (fallback), then inverse, alternating orders
-  const variants: { s: number; o: number }[] = [
-    { s: 0, o: 0 }, { s: 1, o: 0 }, { s: 0, o: 1 }, { s: 1, o: 1 },
+  // Per-orientation starts: original and inverse of each rotated cube.
+  const starts: { tw: number; fl: number; fr: number; ud: number; uu: number; ub: number; par: number }[][] = [];
+  for (let o = 0; o < N_ROT; o++) {
+    const rc = o === 0 ? cube : rotateCubie(cube, o);
+    starts.push([coordsOf(t, rc), coordsOf(t, invertCubie(rc))]);
+  }
+  // variant order: identity first (fallback), then the other axes, then the
+  // inverse splits, then the second face order. Shares sum to 1. The two
+  // biggest original-orientation variants run the deeper (depth-6) ordering;
+  // the rest use depth 5. The second-face-order variants found nothing on
+  // any practice cube, so they get a token share and the freed budget goes
+  // to the identity and Mx variants that actually improve solutions.
+  const variants: { o: number; s: number; f: number; share: number; depth: number }[] = [
+    { o: 0, s: 0, f: 0, share: 0.30, depth: 6 },
+    { o: 1, s: 0, f: 0, share: 0.20, depth: 6 },
+    { o: 2, s: 0, f: 0, share: 0.13, depth: 5 },
+    { o: 0, s: 1, f: 0, share: 0.14, depth: 5 },
+    { o: 1, s: 1, f: 0, share: 0.10, depth: 5 },
+    { o: 2, s: 1, f: 0, share: 0.08, depth: 5 },
+    { o: 0, s: 0, f: 1, share: 0.025, depth: 5 },
+    { o: 0, s: 1, f: 1, share: 0.025, depth: 5 },
   ];
-  const shares = [0.40, 0.30, 0.18, 0.12];
   for (let vi = 0; vi < variants.length; vi++) {
     if (best !== null && best.length <= 14) break; // 14 or less is maximal (par >= 14)
     const v = variants[vi];
-    const cap = Math.max(20000, Math.floor(nodeBudget * shares[vi]));
+    const cap = Math.max(20000, Math.floor(nodeBudget * v.share));
     const maxLen = best === null ? 22 : best.length - 1;
-    const r = searchBest(t, starts[v.s], maxLen, cap, orders[v.o], ORDER_H2_DEPTH, -1);
+    const r = searchBest(t, starts[v.o][v.s], maxLen, cap, orders[v.f], v.depth, -1);
     totalNodes += r.nodes;
-    log(`v${vi} ${v.s === 1 ? 'inv' : 'org'} o${v.o} maxLen=${maxLen} nodes=${r.nodes} n1=${r.nodes1} n2=${r.nodes2} hit=${r.budgetHit} found=${r.moves ? r.moves.length : '-'}`);
+    log(`v${vi} o${v.o} ${v.s === 1 ? 'inv' : 'org'} f${v.f} maxLen=${maxLen} nodes=${r.nodes} n1=${r.nodes1} n2=${r.nodes2} hit=${r.budgetHit} found=${r.moves ? r.moves.length : '-'}`);
     if (r.moves) {
-      const m = v.s === 1 ? invertMoves(r.moves) : r.moves;
+      let m = v.s === 1 ? invertMoves(r.moves) : r.moves;
+      m = mapMoves(m, v.o);
       if (best === null || m.length < best.length) best = m;
     }
   }
   if (best !== null) return { moves: best, nodes: totalNodes };
   // Last resort: one more generous run on the original cube.
-  const fb = searchBest(t, starts[0], 22, Math.max(100000, nodeBudget));
+  const fb = searchBest(t, starts[0][0], 22, Math.max(100000, nodeBudget));
   totalNodes += fb.nodes;
   log(`last-resort nodes=${fb.nodes} hit=${fb.budgetHit} found=${fb.moves ? fb.moves.length : '-'}`);
   if (fb.moves) return { moves: fb.moves, nodes: totalNodes };
